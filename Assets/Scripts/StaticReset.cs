@@ -22,6 +22,7 @@ public static class StaticReset
         // Registries of things in the world, and the events and flags that go with them.
         Lamp.ResetStatics();
         ShadowEntity.ResetStatics();
+        ScourBody.ResetStatics();
         BlindEntity.ResetStatics();
         FlyingEntity.ResetStatics();
         BrokenCar.ResetStatics();
