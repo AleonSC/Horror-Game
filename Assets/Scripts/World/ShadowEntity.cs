@@ -3,7 +3,8 @@ using UnityEngine;
 using UnityEngine.Rendering;
 
 /// <summary>
-/// A tall pitch-black silhouette that materializes in the distance and watches the player.
+/// A tall, starved black figure, its head stitched shut from crown to chin, that materializes in the distance
+/// and watches the player.
 ///
 /// - While the player isn't looking, it creeps a few metres closer every few seconds.
 ///   If a creep would bring it within kill distance, it takes the player (game over).
@@ -15,8 +16,8 @@ using UnityEngine.Rendering;
 /// - While the player is inside a lit lamp's light (or holding a lit torch or lighter) it can't hurt them or enter the light.
 ///   Instead, whenever it isn't being watched, it closes in and circles just outside the light.
 ///
-/// The body is unlit black, so the flashlight doesn't light it: it shows as a solid shadow against
-/// lit trees and ground. Eyes use HDR colors, so they glow if the camera has Bloom.
+/// The body is sculpted (ScourBody): black against the fog, wet skin and bone in the flashlight. As it closes
+/// in, the stitches tear and its whole head splits in two. Eyes use HDR colors, so they glow if the camera has Bloom.
 /// DarkForestGenerator spawns the first one; every lit lamp spawns another.
 /// </summary>
 public class ShadowEntity : MonoBehaviour
@@ -186,7 +187,7 @@ public class ShadowEntity : MonoBehaviour
     public float dismissGlow = 6f;
 
     [Header("Mouth")]
-    [Tooltip("The mouth starts to split open within this distance...")]
+    [Tooltip("Its head starts to split open within this distance...")]
     public float mouthOpenDistance = 6f;
     [Tooltip("...and is fully open at this distance.")]
     public float mouthFullDistance = 2.8f;
@@ -224,8 +225,10 @@ public class ShadowEntity : MonoBehaviour
 
     [Header("Look")]
     public float height = 2.4f;
-    [Tooltip("How thick its limbs and body are (1 = rail thin).")]
+    [Tooltip("How thick the bones of its wings are (1 = rail thin).")]
     public float bulk = 1.3f;
+    [Tooltip("Within this distance of the camera it's drawn in full detail (nearer still for the crowd round the searchlights).")]
+    public float detailDistance = 8f;
 
     [Header("Audio")]
     [Range(0f, 1f)] public float volume = 0.9f;
@@ -410,12 +413,10 @@ public class ShadowEntity : MonoBehaviour
                 break;
         }
 
-        // The mouth splits open slowly, and snaps shut when it's gone.
+        // The head splits open slowly, and snaps shut when it's gone.
         if (CurrentState == State.Hidden || CurrentState == State.Materializing) mouthTarget = mouthOpen = 0f;
         mouthOpen = Mathf.MoveTowards(mouthOpen, mouthTarget, Time.deltaTime * 2.5f);
-        mouth.localScale = new Vector3(Mathf.Lerp(1f, 1.25f, Mathf.Clamp01(mouthOpen - 1f)), Mathf.Max(mouthOpen, 0.001f), 1f); // gaping wider past fully open
-        bool showMouth = mouthOpen > 0.01f;
-        if (mouth.gameObject.activeSelf != showMouth) mouth.gameObject.SetActive(showMouth);
+        PoseHead(mouthOpen);
         UpdateMouthGlare();
     }
 
@@ -1744,6 +1745,20 @@ public class ShadowEntity : MonoBehaviour
     {
         LegDrag();
         UpdateShinFade();
+        foreach (var d in drips) d.rotation = transform.rotation; // hanging straight down, however its arms are held
+        UpdateDetail();
+    }
+
+    /// <summary>The detailed meshes up close, the light ones further off.</summary>
+    void UpdateDetail()
+    {
+        if (!IsVisible || Camera.main == null) return;
+        float near = crowdMember ? detailDistance * 0.6f : detailDistance;
+        if (detailed) near += 1f; // (not flickering between the two at the edge)
+        bool wanted = (Camera.main.transform.position - transform.position).sqrMagnitude < near * near;
+        if (wanted == detailed) return;
+        detailed = wanted;
+        for (int i = 0; i < partFilters.Count; i++) partFilters[i].sharedMesh = detailed ? partMeshes[i].near : partMeshes[i].far;
     }
 
     void BuildSilhouette()
@@ -1754,73 +1769,19 @@ public class ShadowEntity : MonoBehaviour
         visual = new GameObject("Silhouette").transform;
         visual.SetParent(posture, false);
 
-        Material black = MaterialFactory.Unlit(Color.black);
-
-        // Proportions are for a 2.4m figure (+z is forward). Everything is too long and too thin,
-        // and the joints bend the wrong way.
+        AddPart(visual, "Torso");
         for (int side = -1; side <= 1; side += 2)
         {
-            // Legs: thighs angled forward, shins sharply back, and then no feet at all: the shins thin and
-            // fade away into nothing a little above the ground. They hang loose from the hips and knees, and
-            // trail and sway as it moves (LegDrag).
-            Vector3 hip = new Vector3(side * 0.11f, 1.12f, -0.02f);
-            Vector3 knee = new Vector3(side * 0.15f, 0.62f, 0.14f);
-            var legPivot = Pivot(visual, "Leg", hip);
-            Bone(legPivot, black, Vector3.zero, knee - hip, 0.07f);
-            var kneePivot = Pivot(legPivot, "Knee", knee - hip);
-            Knob(kneePivot, black, Vector3.zero, 0.085f);
-            // The shin, in pieces down from the knee, each thinner and fainter than the last.
-            Vector3 toward = new Vector3(side * -0.02f, -0.56f, -0.26f); // (knee down nearly to the ground)
-            const int pieces = 5;
-            var shin = ShinMaterial(black);
-            for (int k = 0; k < pieces; k++)
-            {
-                // Thinning as it goes down, and melting into the fog toward the ground.
-                float t0 = k / (float)pieces, t1 = (k + 1) / (float)pieces;
-                var piece = Bone(kneePivot, shin, toward * t0, toward * t1, Mathf.Lerp(0.045f, 0.016f, t1));
-                if (t0 > 0.4f) piece.GetComponent<Renderer>().shadowCastingMode = ShadowCastingMode.Off;
-            }
-            legPivots[side < 0 ? 0 : 1] = legPivot;
-            kneePivots[side < 0 ? 0 : 1] = kneePivot;
-
-            // Ribs curling round from the spine.
-            for (int r = 0; r < 4; r++)
-            {
-                float y = 1.78f - r * 0.1f;
-                Vector3 back = new Vector3(side * 0.03f, y, -0.08f);
-                Vector3 outer = new Vector3(side * 0.16f, y - 0.04f, 0.0f);
-                Vector3 front = new Vector3(side * 0.05f, y - 0.09f, 0.1f);
-                Bone(visual, black, back, outer, 0.016f);
-                Bone(visual, black, outer, front, 0.014f);
-            }
-
-            // Collarbones and bony shoulders.
-            Vector3 shoulder = new Vector3(side * 0.26f, 1.9f, 0.02f);
-            Bone(visual, black, new Vector3(0f, 1.88f, 0.08f), shoulder, 0.03f);
-            Knob(visual, black, shoulder, 0.075f);
+            string s = side < 0 ? "L" : "R";
+            // Legs: thighs angled forward, shins sharply back, and then no feet at all: the shins thin and melt
+            // into the fog a little above the ground. They hang loose from the hips and knees, and trail and
+            // sway as it moves (LegDrag).
+            var leg = AddPart(visual, "Thigh" + s);
+            legPivots[side < 0 ? 0 : 1] = leg;
+            kneePivots[side < 0 ? 0 : 1] = AddPart(leg, "Shin" + s, ShinMaterial(MaterialFactory.Unlit(Color.black)));
 
             // Arms hang past the knees; the elbow bends backwards.
-            var arm = Pivot(visual, "Arm", shoulder);
-            Vector3 elbow = new Vector3(side * 0.12f, -0.6f, -0.16f);
-            Vector3 wrist = new Vector3(side * 0.06f, -1.22f, 0.1f);
-            Bone(arm, black, Vector3.zero, elbow, 0.045f);
-            Bone(arm, black, elbow, wrist, 0.035f);
-            Knob(arm, black, elbow, 0.06f);
-
-            // Long, curling fingers.
-            var hand = Pivot(arm, "Hand", wrist);
-            for (int f = 0; f < 4; f++)
-            {
-                float spread = (f - 1.5f) * 0.035f;
-                var finger = Pivot(hand, "Finger", new Vector3(spread, 0f, 0.01f));
-                Vector3 mid = new Vector3(spread * 0.6f, -0.17f, 0.02f);
-                Vector3 tip = new Vector3(spread * 1.1f, -0.31f, 0.09f);
-                Bone(finger, black, Vector3.zero, mid, 0.013f);
-                Bone(finger, black, mid, tip, 0.01f);
-                fingers.Add(finger);
-                fingerRest.Add(finger.localRotation);
-            }
-
+            var arm = AddArm(s);
             if (side < 0) leftArm = arm; else rightArm = arm;
         }
 
@@ -1830,47 +1791,24 @@ public class ShadowEntity : MonoBehaviour
             int pairs = Random.Range(1, Mathf.Max(1, maxExtraArmPairs) + 1);
             for (int pair = 0; pair < pairs; pair++)
                 for (int side = -1; side <= 1; side += 2)
-                    BuildExtraArm(black, side, 1.68f - pair * 0.2f, pair);
+                    BuildExtraArm(side, 1.68f - pair * 0.2f);
         }
 
-        // Hunched spine with knobbly vertebrae, a narrow pelvis and caved-in chest.
-        Vector3[] spine =
-        {
-            new Vector3(0f, 1.12f, -0.03f), new Vector3(0f, 1.45f, -0.1f),
-            new Vector3(0f, 1.78f, -0.04f), new Vector3(0f, 1.95f, 0.12f),
-        };
-        for (int i = 0; i < spine.Length - 1; i++)
-        {
-            Bone(visual, black, spine[i], spine[i + 1], 0.06f);
-            Knob(visual, black, spine[i] + new Vector3(0f, 0f, -0.035f), 0.055f);
-        }
-        var pelvis = CreatePart(PrimitiveType.Sphere, black, visual).transform;
-        pelvis.localPosition = new Vector3(0f, 1.12f, -0.02f) * scale;
-        pelvis.localScale = new Vector3(0.24f * bulk, 0.13f, 0.15f * bulk) * scale;
-        var chest = CreatePart(PrimitiveType.Capsule, black, visual).transform;
-        chest.localPosition = new Vector3(0f, 1.66f, -0.02f) * scale;
-        chest.localRotation = Quaternion.Euler(18f, 0f, 0f);
-        chest.localScale = new Vector3(0.24f * bulk, 0.22f, 0.13f * bulk) * scale;
-
-        // A long neck jutting forward, and a small, too-tall head.
-        Vector3 neckTop = new Vector3(0f, 2.12f, 0.24f);
-        Bone(visual, black, spine[spine.Length - 1], neckTop, 0.05f);
-        headPivot = Pivot(visual, "Head", neckTop);
-        var skull = CreatePart(PrimitiveType.Sphere, black, headPivot).transform;
-        skull.localPosition = new Vector3(0f, 0.1f, 0.02f) * scale;
-        skull.localScale = new Vector3(0.2f, 0.3f, 0.22f) * scale;
-        var jaw = CreatePart(PrimitiveType.Sphere, black, headPivot).transform;
-        jaw.localPosition = new Vector3(0f, -0.05f, 0.07f) * scale;
-        jaw.localRotation = Quaternion.Euler(20f, 0f, 0f);
-        jaw.localScale = new Vector3(0.12f, 0.1f, 0.16f) * scale;
-
+        // A long neck jutting forward, and a tall head in two halves, stitched together down the front.
+        headPivot = Pivot(visual, "Head", ScourBody.Get("HeadL").pivot);
         // Fog-free, so eyeshine glints back from far off in the mist.
         eyeMat = MaterialFactory.NoFog(eyeColor * eyeIntensity);
-        eyeBaseScale = new Vector3(0.035f, 0.025f, 0.02f) * scale;
-        leftEye = CreatePart(PrimitiveType.Sphere, eyeMat, headPivot).transform;
-        leftEye.localPosition = new Vector3(-0.05f, 0.12f, 0.125f) * scale;
-        rightEye = CreatePart(PrimitiveType.Sphere, eyeMat, headPivot).transform;
-        rightEye.localPosition = new Vector3(0.05f, 0.12f, 0.125f) * scale;
+        eyeBaseScale = new Vector3(0.026f, 0.024f, 0.018f) * scale;
+        for (int i = 0; i < 2; i++)
+        {
+            int side = i == 0 ? -1 : 1;
+            string s = side < 0 ? "L" : "R";
+            headHalves[i] = AddPart(headPivot, "Head" + s);
+            teeth[i] = AddPart(headHalves[i], "Teeth" + s);
+            var eye = CreatePart(PrimitiveType.Sphere, eyeMat, headHalves[i]).transform; // one goes with each half
+            eye.localPosition = new Vector3(side * 0.038f, 0.127f, 0.09f) * scale;
+            if (side < 0) leftEye = eye; else rightEye = eye;
+        }
 
         BuildMouth();
 
@@ -1886,85 +1824,110 @@ public class ShadowEntity : MonoBehaviour
         SetEyes(1f, eyeIntensity);
     }
 
-    /// <summary>
-    /// An extra arm growing out of the side of the ribcage at a height: thinner and longer than the real
-    /// ones, splayed out, with its own curling fingers. It moves out of step with everything else.
-    /// </summary>
-    void BuildExtraArm(Material black, int side, float y, int pair)
+    // The sculpted parts, for swapping between their detailed and light meshes.
+    readonly List<MeshFilter> partFilters = new List<MeshFilter>();
+    readonly List<ScourBody.Part> partMeshes = new List<ScourBody.Part>();
+    readonly List<Transform> drips = new List<Transform>();
+    bool detailed;
+
+    /// <summary>Hangs a part of the sculpted body on its joint; returns the joint.</summary>
+    Transform AddPart(Transform parent, string name, Material material = null)
     {
-        Vector3 root = new Vector3(side * 0.15f, y, -0.02f);
-        Knob(visual, black, root, 0.045f);
+        var part = ScourBody.Get(name);
+        var pivot = Pivot(parent, name, part.pivot);
+        pivot.localRotation = part.rest;
+        var go = new GameObject("Mesh");
+        go.transform.SetParent(pivot, false);
+        go.transform.localScale = Vector3.one * scale;
+        var filter = go.AddComponent<MeshFilter>();
+        filter.sharedMesh = part.far;
+        var r = go.AddComponent<MeshRenderer>();
+        r.sharedMaterial = material != null ? material : ScourBody.Skin;
+        r.shadowCastingMode = material != null ? ShadowCastingMode.Off : ShadowCastingMode.On; // (the shins melt away: no shadow)
+        partFilters.Add(filter);
+        partMeshes.Add(part);
+        return pivot;
+    }
 
-        var arm = Pivot(visual, "Extra Arm", root);
-        arm.localRotation = Quaternion.Euler(Random.Range(-25f, 15f), 0f, side * Random.Range(18f, 40f));
-        float length = 1.15f + pair * 0.1f;
-        Vector3 elbow = new Vector3(side * 0.08f, -0.55f * length, 0.12f);
-        Vector3 wrist = new Vector3(side * 0.03f, -1.05f * length, -0.05f);
-        Bone(arm, black, Vector3.zero, elbow, 0.03f);
-        Bone(arm, black, elbow, wrist, 0.024f);
-        Knob(arm, black, elbow, 0.045f);
-
-        var hand = Pivot(arm, "Hand", wrist);
-        for (int f = 0; f < 3; f++)
+    /// <summary>An arm, with long fingers that curl on their own and strands of wet skin hanging off the elbow.</summary>
+    Transform AddArm(string side)
+    {
+        var arm = AddPart(visual, "Arm" + side);
+        drips.Add(AddPart(arm, "Drips" + side));
+        for (int f = 0; f < 6; f++)
         {
-            float spread = (f - 1f) * 0.03f;
-            var finger = Pivot(hand, "Finger", new Vector3(spread, 0f, 0.01f));
-            Vector3 mid = new Vector3(spread * 0.6f, -0.15f, 0.03f);
-            Vector3 tip = new Vector3(spread * 1.2f, -0.28f, 0.1f);
-            Bone(finger, black, Vector3.zero, mid, 0.01f);
-            Bone(finger, black, mid, tip, 0.008f);
+            var finger = AddPart(arm, "Finger" + side + f);
             fingers.Add(finger);
             fingerRest.Add(finger.localRotation);
         }
+        return arm;
+    }
 
+    /// <summary>
+    /// An extra arm growing out of the side of the ribcage at a height: smaller than the real ones, splayed out,
+    /// with its own curling fingers. It moves out of step with everything else.
+    /// </summary>
+    void BuildExtraArm(int side, float y)
+    {
+        var arm = AddArm(side < 0 ? "L" : "R");
+        arm.localPosition = new Vector3(side * 0.13f, y, -0.02f) * scale;
+        arm.localRotation = Quaternion.Euler(Random.Range(-25f, 15f), 0f, side * Random.Range(18f, 40f));
+        arm.localScale = Vector3.one * Random.Range(0.75f, 0.9f);
         extraArms.Add(arm);
         extraArmRest.Add(arm.localRotation);
     }
 
-    /// <summary>
-    /// A thin, too-wide split across the lower face, dark red inside, lined with narrow teeth. Scaled
-    /// vertically by how open it is; hidden when shut.
-    /// </summary>
-    // The mouth: a gaping hole that drops open, lit from inside, glaring light out of it.
-    Material mouthGlowMat, mouthBeamMat;
-    Light mouthLight;
+    // The mouth is the whole head: two halves, hollow, hinged at the neck, lit from inside.
+    readonly Transform[] headHalves = new Transform[2], teeth = new Transform[2];
+    Transform threads, throat;
+    Light mouthLight, throatLight;
     Transform mouthBeam;
+    Material mouthGlowMat, mouthBeamMat;
     Color glowColor = new Color(1f, 0.08f, 0.05f);
 
     /// <summary>
-    /// Not a grin: a mouth that drops open, far too wide and tall, a ring of thin fangs round its rim, and
-    /// inside it a light, burning the colour of its eyes, glaring out of it: lighting what it faces, a faint
-    /// cone of glare spilling out ahead. Closed it's nothing at all. (Its size follows mouthOpen.)
+    /// How far open its head is: 0 stitched shut, 1 split wide, and wider past that. The halves fall away to
+    /// either side and swing open at the front, the teeth sliding out along the edges.
+    /// </summary>
+    void PoseHead(float open)
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            float side = i == 0 ? -1f : 1f;
+            headHalves[i].localPosition = new Vector3(side * 0.012f, -0.03f, 0f) * (Mathf.Clamp01(open) * scale);
+            headHalves[i].localRotation = Quaternion.Euler(0f, side * 16f * open, -side * 25f * open);
+            teeth[i].localScale = new Vector3(Mathf.Lerp(0.2f, 1f, open), 1f, 1f);
+        }
+        bool shown = open > 0.01f;
+        if (mouth.gameObject.activeSelf != shown) mouth.gameObject.SetActive(shown);
+        threads.localScale = new Vector3(Mathf.Max(open, 0.001f), 1f, 1f); // stretched between the halves
+        throat.localScale = new Vector3(0.06f, 0.1f, 0.05f) * (scale * Mathf.Clamp(open, 0.001f, 1f));
+    }
+
+    /// <summary>
+    /// What's inside the head, seen when it splits: a tongue, threads strung between the halves, and a light down
+    /// its throat so bright it glares, with a cone of glare spilling out ahead.
     /// </summary>
     void BuildMouth()
     {
-        mouth = Pivot(headPivot, "Mouth", new Vector3(0f, -0.005f, 0.11f));
-        var dark = MaterialFactory.NoFog(new Color(0.05f, 0.005f, 0.004f));
-        var hole = CreatePart(PrimitiveType.Sphere, dark, mouth).transform;
-        hole.localScale = new Vector3(0.095f, 0.15f, 0.04f) * scale;
-        // The light down its throat: a blazing core, brightest in the middle.
+        mouth = Pivot(headPivot, "Mouth", Vector3.zero);
+        AddPart(mouth, "Tongue");
+        threads = AddPart(mouth, "Threads");
         mouthGlowMat = MaterialFactory.NoFog(glowColor * 4f);
-        var core = CreatePart(PrimitiveType.Sphere, mouthGlowMat, mouth).transform;
-        core.localPosition = new Vector3(0f, 0f, 0.006f) * scale;
-        core.localScale = new Vector3(0.06f, 0.11f, 0.03f) * scale;
-        // Thin fangs all round the rim, pointing in.
-        var toothMat = MaterialFactory.Unlit(new Color(0.5f, 0.48f, 0.42f));
-        for (int i = 0; i < 12; i++)
-        {
-            float a = i / 12f * Mathf.PI * 2f;
-            Vector3 rim = new Vector3(Mathf.Cos(a) * 0.046f, Mathf.Sin(a) * 0.074f, 0.014f);
-            var tooth = CreatePart(PrimitiveType.Cube, toothMat, mouth).transform;
-            tooth.localPosition = rim * scale;
-            tooth.localRotation = Quaternion.Euler(0f, 0f, a * Mathf.Rad2Deg + 90f);
-            tooth.localScale = new Vector3(0.006f, 0.026f, 0.005f) * scale;
-        }
-        mouth.localScale = new Vector3(1f, 0.001f, 1f);
-        mouth.gameObject.SetActive(false);
+        throat = CreatePart(PrimitiveType.Sphere, mouthGlowMat, mouth).transform;
+        throat.localPosition = new Vector3(0f, 0.035f, 0.03f) * scale;
+        throatLight = new GameObject("Throat Glow").AddComponent<Light>(); // on the flesh and teeth round it
+        throatLight.transform.SetParent(mouth, false);
+        throatLight.transform.localPosition = new Vector3(0f, 0.09f, 0.12f) * scale;
+        throatLight.type = LightType.Point;
+        throatLight.range = 1.2f;
+        throatLight.shadows = LightShadows.None;
+        PoseHead(0f);
 
         // The glare: a real light thrown out ahead of it, and a faint cone of it in the air.
         mouthLight = new GameObject("Mouth Glare").AddComponent<Light>();
         mouthLight.transform.SetParent(headPivot, false);
-        mouthLight.transform.localPosition = new Vector3(0f, -0.005f, 0.12f) * scale;
+        mouthLight.transform.localPosition = new Vector3(0f, 0.07f, 0.12f) * scale;
         mouthLight.type = LightType.Spot;
         mouthLight.spotAngle = 55f;
         mouthLight.range = 14f;
@@ -1978,7 +1941,7 @@ public class ShadowEntity : MonoBehaviour
             mouthBeamMat.SetFloat("_FadeOut", 0.65f); // (thinning to nothing, no hard end)
             var go = new GameObject("Mouth Glare Cone");
             go.transform.SetParent(headPivot, false);
-            go.transform.localPosition = new Vector3(0f, -0.005f, 0.13f) * scale;
+            go.transform.localPosition = new Vector3(0f, 0.07f, 0.13f) * scale;
             go.AddComponent<MeshFilter>().sharedMesh = WatcherEvent.BuildBeamMesh();
             var r = go.AddComponent<MeshRenderer>();
             r.sharedMaterial = mouthBeamMat;
@@ -2014,6 +1977,8 @@ public class ShadowEntity : MonoBehaviour
         bool shown = open > 0.05f && bodyRenderers != null && bodyRenderers.Length > 0 && bodyRenderers[0].enabled;
         float flicker = 0.85f + 0.15f * Mathf.PerlinNoise(Time.time * 9f, 3.3f);
         if (mouthGlowMat != null) MaterialFactory.SetColor(mouthGlowMat, glowColor * (1f + 6f * open) * flicker);
+        throatLight.color = glowColor;
+        throatLight.intensity = 1.2f * open * flicker;
         if (mouthLight != null)
         {
             mouthLight.enabled = shown;
